@@ -1,0 +1,648 @@
+#!/usr/bin/env python3
+"""certhub —— 把「域名证书到期巡检 / 续期 / 生效探查 / 通知」做成一个能在 cron 里跑的脚本。
+
+它只做五件事：
+  1. 读 /etc/certhub/domains.toml 的域名清单
+  2. 看 NAS 上对应证书还剩多少天
+  3. 剩余 <= renew_before_days 就用 acme.sh 走阿里云 DNS-01 重新签发
+  4. 先写本地留版本，再原子写 NAS
+  5. 探查各端口的 HTTPS 是否真的换上了新证书，最后发一封带超链接的通知信
+
+用法：
+  certhub check              # 定时任务入口（默认）
+  certhub list               # 看清单 + 证书状态
+  certhub probe              # 只看各端口 HTTPS 生效情况
+  certhub issue <域名>        # 立刻签发/续期一张
+  certhub mail-test          # 发测试信
+
+只用标准库。密钥来自 /etc/certhub/secrets.toml（0600），不落日志、不进邮件。
+"""
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import smtplib
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import tomllib
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from email.utils import formatdate
+
+CONFIG = os.environ.get("CERTHUB_CONFIG", "/etc/certhub/domains.toml")
+SECRETS = os.environ.get("CERTHUB_SECRETS", "/etc/certhub/secrets.toml")
+CST = timezone(timedelta(hours=8))
+
+DEFAULTS = {
+    "renew_before_days": 30,
+    "notify_days": [30, 14, 7, 3, 1],
+    "nas_dir": "/mnt/nas-docs/code/certs",
+    "state_path": "/var/lib/certhub/state.json",
+    "staging_dir": "/var/lib/certhub/staging",
+    "versions_dir": "/var/lib/certhub/versions",
+    "acme_home": "/var/lib/certhub/acme",
+    "acme_bin": "/opt/acme.sh/acme.sh",
+    "keylength": "ec-256",
+    "ca": "letsencrypt",
+    "keep_versions": 5,
+    "acme_timeout": 600,
+    "probe_timeout": 8,
+    "trigger_after_write": False,
+}
+
+
+# ---------------------------------------------------------------- 基础设施
+def log(msg: str) -> None:
+    print(f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%SZ')} {msg}", flush=True)
+
+
+def load_toml(path: str) -> dict:
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
+def settings() -> dict:
+    cfg = load_toml(CONFIG)
+    s = dict(DEFAULTS)
+    s.update(cfg.get("settings", {}))
+    s["_domains"] = cfg.get("domain", [])
+    s["_units"] = cfg.get("units", {})
+    return s
+
+
+def secrets() -> dict:
+    return load_toml(SECRETS)
+
+
+def sh(cmd: list[str], env: dict | None = None, timeout: int = 600) -> tuple[int, str]:
+    e = dict(os.environ)
+    if env:
+        e.update(env)
+    p = subprocess.run(cmd, capture_output=True, text=True, env=e, timeout=timeout)
+    return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+
+def sh_bytes(cmd: list[str], stdin: bytes | None = None, timeout: int = 30) -> tuple[int, bytes]:
+    p = subprocess.run(cmd, input=stdin, capture_output=True, timeout=timeout)
+    return p.returncode, p.stdout
+
+
+def nas_name(dom: dict) -> str:
+    return dom.get("file") or dom["name"].replace("*", "wildcard")
+
+
+def home_url(dom: dict) -> str:
+    return dom.get("home_url") or f"https://{dom['name'].replace('*.', '')}/"
+
+
+# ---------------------------------------------------------------- 证书解析
+def pubkey_hash(path: str, key: bool) -> str:
+    """证书或私钥的公钥指纹（DER 的 sha256），用于校验「证书与私钥配对」和「NAS 回读一致」"""
+    if key:
+        rc, der = sh_bytes(["openssl", "pkey", "-in", path, "-pubout", "-outform", "DER"])
+    else:
+        rc, pem = sh_bytes(["openssl", "x509", "-in", path, "-pubkey", "-noout"])
+        if rc != 0 or not pem:
+            return ""
+        rc, der = sh_bytes(["openssl", "pkey", "-pubin", "-outform", "DER"], stdin=pem)
+    if rc != 0 or not der:
+        return ""
+    return hashlib.sha256(der).hexdigest()
+
+
+def parse_cert_text(text: str) -> dict:
+    na = re.search(r"notAfter=(.+)", text)
+    se = re.search(r"serial=([0-9A-Fa-f]+)", text)
+    iss = re.search(r"issuer=(.+)", text)
+    out = {"raw_issuer": iss.group(1).strip() if iss else "", "serial": se.group(1) if se else ""}
+    if na:
+        try:
+            out["not_after"] = datetime.strptime(na.group(1).strip(), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+        except ValueError:
+            out["not_after"] = None
+    out["san"] = re.findall(r"DNS:([^,\s]+)", text)
+    return out
+
+
+def cert_info(path: str) -> dict | None:
+    """返回 {not_after, serial, san, pubkey, der_sha256}；读不到返回 None"""
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return None
+    rc, out = sh(["openssl", "x509", "-in", path, "-noout", "-enddate", "-serial",
+                  "-issuer", "-ext", "subjectAltName"], timeout=30)
+    if rc != 0:
+        return None
+    info = parse_cert_text(out)
+    if not info.get("not_after"):
+        return None
+    rc2, der = sh_bytes(["openssl", "x509", "-in", path, "-outform", "DER"], timeout=30)
+    info["der_sha256"] = hashlib.sha256(der).hexdigest() if rc2 == 0 and der else ""
+    info["pubkey"] = pubkey_hash(path, key=False)
+    return info
+
+
+def days_left(not_after: datetime) -> int:
+    return (not_after - datetime.now(timezone.utc)).days
+
+
+def fmt_utc(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def fmt_cst(dt: datetime) -> str:
+    return dt.astimezone(CST).strftime("%Y-%m-%d %H:%M")
+
+
+# ---------------------------------------------------------------- 端口生效探查
+def probe_endpoints(s: dict, dom: dict) -> list[tuple[str, int]]:
+    """probe 支持三种写法：39070 / "39070" / "host:port"。裸端口用域名当主机。"""
+    out: list[tuple[str, int]] = []
+    for item in dom.get("probe", []) or []:
+        txt = str(item).strip()
+        if ":" in txt and not txt.isdigit():
+            host, port = txt.rsplit(":", 1)
+        else:
+            host, port = dom["name"].replace("*.", ""), txt
+        try:
+            out.append((host, int(port)))
+        except ValueError:
+            log(f"忽略无法解析的 probe 项：{item}")
+    # 去重且保持顺序
+    seen, uniq = set(), []
+    for hp in out:
+        if hp not in seen:
+            seen.add(hp)
+            uniq.append(hp)
+    return uniq
+
+
+def probe_one(host: str, port: int, sni: str, managed_fp: str, timeout: int = 8) -> dict:
+    rec = {"endpoint": f"{host}:{port}", "host": host, "port": port,
+           "reachable": False, "match": False, "fp": "", "not_after": None,
+           "raw_issuer": "", "san": [], "err": ""}
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=sni) as ss:
+                der = ss.getpeercert(binary_form=True)
+        if not der:
+            rec["err"] = "握手成功但拿不到证书"
+            return rec
+        rec["reachable"] = True
+        rec["fp"] = hashlib.sha256(der).hexdigest()
+        rc, out = sh_bytes(["openssl", "x509", "-inform", "DER", "-noout", "-enddate", "-issuer", "-ext", "subjectAltName"], stdin=der)
+        txt = out.decode("utf-8", "replace")
+        info = parse_cert_text(txt)
+        rec["not_after"] = info.get("not_after")
+        rec["raw_issuer"] = info.get("raw_issuer", "")
+        rec["san"] = info.get("san", [])
+        rec["match"] = bool(managed_fp) and rec["fp"] == managed_fp
+    except socket.timeout:
+        rec["err"] = "连接超时"
+    except ConnectionRefusedError:
+        rec["err"] = "连接被拒绝"
+    except ssl.SSLError as ex:
+        rec["err"] = f"TLS 握手失败：{str(ex)[:80]}"
+    except OSError as ex:
+        rec["err"] = f"{type(ex).__name__}: {str(ex)[:80]}"
+    return rec
+
+
+def probe_all(s: dict, dom: dict, managed: dict | None) -> list[dict]:
+    fp = (managed or {}).get("der_sha256", "")
+    sni = dom["name"].replace("*.", "")
+    return [probe_one(h, p, sni, fp, s["probe_timeout"]) for h, p in probe_endpoints(s, dom)]
+
+
+def probe_summary(probes: list[dict]) -> str:
+    if not probes:
+        return ""
+    parts = []
+    for p in probes:
+        if not p["reachable"]:
+            parts.append(f"{p['port']} ✗ {p['err']}")
+        elif p["match"]:
+            d = days_left(p["not_after"]) if p["not_after"] else -999
+            parts.append(f"{p['port']} ✅ 已生效（剩 {d} 天）")
+        else:
+            d = days_left(p["not_after"]) if p["not_after"] else -999
+            when = f"{d} 天" if d >= 0 else f"已过期 {-d} 天"
+            parts.append(f"{p['port']} ⚠️ 仍在用旧证书（{when}）")
+    return " · ".join(parts)
+
+
+# ---------------------------------------------------------------- 状态
+def state_load(path: str) -> dict:
+    if os.path.isfile(path):
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except Exception:
+            return {"domains": {}}
+    return {"domains": {}}
+
+
+def state_save(path: str, st: dict) -> None:
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d)
+    with os.fdopen(fd, "w") as f:
+        json.dump(st, f, ensure_ascii=False, indent=2, default=str)
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- 签发与发布
+def run_issue(s: dict, dom: dict, acct_email: str) -> tuple[bool, str]:
+    name = dom["name"]
+    ns = nas_name(dom)
+    staging = s["staging_dir"]
+    os.makedirs(staging, exist_ok=True)
+
+    sec = secrets()["alidns"]
+    env = {"Ali_Key": sec["key"], "Ali_Secret": sec["secret"]}
+
+    base = [
+        s["acme_bin"], "--home", s["acme_home"], "--config-home", s["acme_home"],
+        "--cert-home", s["acme_home"], "--server", s["ca"], "--keylength", s["keylength"],
+        "--accountemail", acct_email, "--log",
+    ]
+
+    cmd = base + ["--issue", "--dns", "dns_ali", "-d", name]
+    for extra in dom.get("san", []) or []:
+        cmd += ["-d", extra]
+    cmd += ["--force"]
+
+    rc, out = sh(cmd, env=env, timeout=s["acme_timeout"])
+    tail = "\n".join([l for l in out.strip().splitlines() if l.strip()][-6:])
+    if rc != 0:
+        return False, f"acme.sh --issue 失败(rc={rc})：{tail[:400]}"
+
+    ecc = ["--ecc"] if s["keylength"].startswith("ec") else []
+    cert_tmp = os.path.join(staging, ns + ".pem")
+    key_tmp = os.path.join(staging, ns + ".key")
+    rc2, out2 = sh(
+        base + ecc + ["--install-cert", "-d", name,
+                      "--fullchain-file", cert_tmp, "--key-file", key_tmp],
+        env=env, timeout=180,
+    )
+    if rc2 != 0 or not (os.path.isfile(cert_tmp) and os.path.isfile(key_tmp)):
+        return False, f"acme.sh --install-cert 失败(rc={rc2})：{out2.strip()[-300:]}"
+
+    if not pubkey_hash(cert_tmp, key=False) or pubkey_hash(cert_tmp, key=False) != pubkey_hash(key_tmp, key=True):
+        return False, "生成的证书与私钥公钥不匹配，已放弃写入"
+
+    return True, "acme.sh 签发完成"
+
+
+def archive_and_publish(s: dict, dom: dict, cert_tmp: str, key_tmp: str) -> tuple[bool, str]:
+    """本地留版本 → 原子写 NAS → 回读校验"""
+    ns = nas_name(dom)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+
+    vdir = os.path.join(s["versions_dir"], ns)
+    os.makedirs(vdir, exist_ok=True)
+    for src, ext in ((cert_tmp, "pem"), (key_tmp, "key")):
+        shutil.copy2(src, os.path.join(vdir, f"{stamp}.{ext}"))
+    old = sorted(os.listdir(vdir))
+    for f in old[: max(0, len(old) - s["keep_versions"] * 2)]:
+        os.remove(os.path.join(vdir, f))
+
+    nas = s["nas_dir"]
+    if not os.path.isdir(nas):
+        return False, f"NAS 目录不可达：{nas}（本地版本已保留 {vdir}）"
+
+    try:
+        for src, ext in ((cert_tmp, "pem"), (key_tmp, "key")):
+            dst = os.path.join(nas, f"{ns}.{ext}")
+            tmp = dst + ".new"
+            with open(src, "rb") as fi, open(tmp, "wb") as fo:
+                fo.write(fi.read())
+                fo.flush()
+                os.fsync(fo.fileno())
+            os.replace(tmp, dst)
+    except OSError as ex:
+        return False, f"写 NAS 失败：{ex}（本地版本已保留 {vdir}）"
+
+    back = cert_info(os.path.join(nas, f"{ns}.pem"))
+    if not back or back["pubkey"] != pubkey_hash(cert_tmp, key=False):
+        return False, f"NAS 回读校验不一致：{nas}/{ns}.pem"
+    return True, f"已写 NAS：{ns}.pem / {ns}.key（版本 {stamp}）"
+
+
+def try_trigger(s: dict, dom: dict) -> str:
+    unit = (s.get("_units") or {}).get(dom.get("deploy", ""), "")
+    if not unit:
+        return ""
+    rc, out = sh(["sudo", "-n", "systemctl", "start", unit], timeout=180)
+    return f"{unit} {'已触发' if rc == 0 else '触发失败：' + out.strip()[-160:]}"
+
+
+# ---------------------------------------------------------------- 邮件
+def link_html(link: dict) -> str:
+    url = link["url"]
+    text = link.get("text") or url
+    return (f'<a href="{html.escape(url, quote=True)}" '
+            f'style="color:#2f6df6;text-decoration:none">{html.escape(text)}</a>')
+
+
+def build_mail(s: dict, events: list[dict], failed: bool) -> tuple[str, str, str]:
+    """返回 (subject, text, html)"""
+    date_cst = fmt_cst(datetime.now(timezone.utc))
+    subject = f"[certhub] {'失败' if failed else '变动'} {len(events)} 条 · {date_cst[:10]}"
+
+    tl = [f"certhub 巡检结果 {date_cst}（北京时间）", ""]
+    hb = [
+        '<div style="font-family:-apple-system,Segoe UI,Microsoft YaHei,sans-serif;font-size:14px;'
+        'color:#16202e;line-height:1.6;max-width:720px">',
+        f'<p style="margin:0 0 14px;color:#6b7789;font-size:13px">certhub 巡检结果 · '
+        f'{html.escape(date_cst)}（北京时间）</p>',
+    ]
+
+    for ev in events:
+        tl.append(f"[{ev['kind']}] {ev['domain']}")
+        hb.append('<div style="border:1px solid #e4e8ef;border-radius:10px;padding:12px 14px;margin:0 0 12px">')
+        # 域名标题做成真链接，避免邮件网关把它当成裸域名自动链化成相对地址
+        title = (f'<a href="{html.escape(ev.get("home_url", "https://" + ev["domain"]), quote=True)}" '
+                 f'style="color:#16202e;text-decoration:none;font-weight:600">{html.escape(ev["domain"])}</a>')
+        hb.append(f'<div style="margin-bottom:4px">{title}'
+                  f'<span style="font-weight:400;color:#6b7789;font-size:12px"> · {html.escape(ev["kind"])}</span></div>')
+        for line in ev["detail"].split("\n"):
+            tl.append("    " + line)
+            hb.append(f'<div style="color:#39465a;font-size:13px">{html.escape(line)}</div>')
+        if ev.get("links"):
+            tl.append("    去哪更新：")
+            hb.append('<div style="margin-top:8px;font-size:13px;color:#6b7789">去哪更新：</div>')
+            hb.append('<ul style="margin:4px 0 0;padding-left:18px">')
+            for lk in ev["links"]:
+                tl.append(f"     - {lk.get('label', '链接')}：{lk.get('text') or lk['url']}")
+                hb.append(f"<li>{link_html(lk)}</li>")
+            hb.append("</ul>")
+        hb.append("</div>")
+        tl.append("")
+
+    tl += ["证书目录（NAS）：\\\\192.168.31.200\\文档\\code\\certs\\",
+           "服务位置：ai205 192.168.31.205 · 清单 /etc/certhub/domains.toml"]
+    hb.append('<div style="margin-top:16px;padding-top:10px;border-top:1px solid #e4e8ef;color:#93a0b1;font-size:12px">')
+    hb.append('证书目录（NAS）：<a href="file://192.168.31.200/文档/code/certs/" style="color:#2f6df6">'
+              '\\\\192.168.31.200\\文档\\code\\certs\\</a><br>')
+    hb.append("服务位置：ai205 192.168.31.205 · 清单 /etc/certhub/domains.toml")
+    hb.append("</div></div>")
+    return subject, "\n".join(tl) + "\n", "\n".join(hb)
+
+
+def send_mail(s: dict, subject: str, text: str, html_body: str | None = None) -> tuple[bool, str]:
+    sm = secrets()["smtp"]
+    ctx = ssl.create_default_context()
+    try:
+        if sm["secure"] == "ssl":
+            srv = smtplib.SMTP_SSL(sm["host"], sm["port"], timeout=25, context=ctx)
+        else:
+            srv = smtplib.SMTP(sm["host"], sm["port"], timeout=25)
+            srv.ehlo()
+            srv.starttls(context=ctx)
+            srv.ehlo()
+        srv.login(sm["user"], sm["password"])
+        msg = EmailMessage()
+        msg["From"] = sm["from"]
+        msg["To"] = sm["to"]
+        msg["Subject"] = subject
+        msg["Date"] = formatdate(localtime=True)
+        msg.set_content(text)
+        if html_body:
+            msg.add_alternative(html_body, subtype="html")
+        srv.send_message(msg)
+        srv.quit()
+        return True, "邮件已发送"
+    except Exception as ex:
+        return False, f"邮件发送失败：{type(ex).__name__}: {str(ex)[:200]}"
+
+
+def dom_links(dom: dict, extra: list[dict] | None = None) -> list[dict]:
+    links = list(dom.get("links", []) or [])
+    if extra:
+        links += extra
+    return links
+
+
+def probe_links(probes: list[dict]) -> list[dict]:
+    out = []
+    for p in probes:
+        if p["reachable"]:
+            out.append({"label": f"打开 :{p['port']}",
+                        "url": f"https://{p['host']}:{p['port']}/",
+                        "text": f"https://{p['host']}:{p['port']}/"})
+    return out
+
+
+# ---------------------------------------------------------------- 命令
+def cmd_list(s: dict) -> int:
+    print(f"{'域名':<24}{'到期(UTC)':<20}{'剩余':>5}  {'状态':<8} {'生效探查':<22} NAS 文件")
+    print("-" * 118)
+    for dom in s["_domains"]:
+        ns = nas_name(dom)
+        ci = cert_info(os.path.join(s["nas_dir"], ns + ".pem"))
+        if not ci:
+            print(f"{dom['name']:<24}{'-':<20}{'-':>5}  {'无证书':<8} {'-':<22} {ns}.pem")
+            continue
+        d = days_left(ci["not_after"])
+        st = "已过期" if d < 0 else ("紧急" if d <= 7 else ("即将到期" if d <= s["renew_before_days"] else "正常"))
+        probes = probe_all(s, dom, ci)
+        ok = sum(1 for p in probes if p["match"])
+        ps = f"{ok}/{len(probes)} 已生效" if probes else "未登记"
+        print(f"{dom['name']:<24}{fmt_utc(ci['not_after']):<20}{d:>5}  {st:<8} {ps:<22} {ns}.pem")
+    print()
+    print("明细：certhub probe")
+    return 0
+
+
+def cmd_probe(s: dict) -> int:
+    rc = 0
+    for dom in s["_domains"]:
+        ci = cert_info(os.path.join(s["nas_dir"], nas_name(dom) + ".pem"))
+        probes = probe_all(s, dom, ci)
+        if not probes:
+            print(f"{dom['name']}: 未登记 probe")
+            continue
+        print(f"\n== {dom['name']}  (清单证书：{fmt_utc(ci['not_after']) if ci else '无'})")
+        for p in probes:
+            if not p["reachable"]:
+                print(f"   {p['endpoint']:<34} ✗ {p['err']}")
+                rc = 1
+                continue
+            mark = "✅ 已生效" if p["match"] else "⚠️ 旧证书"
+            left = days_left(p["not_after"]) if p["not_after"] else -999
+            print(f"   {p['endpoint']:<34} {mark:<10} 剩 {left:>4} 天  {p['raw_issuer'][:46]}")
+            if not p["match"]:
+                rc = 1
+    return rc
+
+
+def cmd_issue(s: dict, name: str) -> int:
+    dom = next((d for d in s["_domains"] if d["name"] == name), None)
+    if not dom:
+        print(f"清单里没有 {name}")
+        return 2
+    ok, msg = run_issue(s, dom, s.get("acme_email") or secrets()["smtp"]["from"])
+    print(msg)
+    if not ok:
+        return 1
+    ns = nas_name(dom)
+    ok2, msg2 = archive_and_publish(s, dom, os.path.join(s["staging_dir"], ns + ".pem"),
+                                    os.path.join(s["staging_dir"], ns + ".key"))
+    print(msg2)
+    return 0 if ok2 else 1
+
+
+def cmd_check(s: dict) -> int:
+    st = state_load(s["state_path"])
+    dst = st.setdefault("domains", {})
+    events: list[dict] = []
+    failed = False
+    acct = s.get("acme_email") or secrets()["smtp"]["from"]
+
+    for dom in s["_domains"]:
+        name, ns = dom["name"], nas_name(dom)
+        pem = os.path.join(s["nas_dir"], ns + ".pem")
+        rec = dst.setdefault(name, {})
+        rec["last_check"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        ci = cert_info(pem)
+        need = ci is None or days_left(ci["not_after"]) <= s["renew_before_days"]
+
+        if not need:
+            d = days_left(ci["not_after"])
+            rec.update(not_after=ci["not_after"].isoformat(), days=d, serial=ci["serial"])
+            notified = rec.setdefault("notified", {})
+            key = ci["serial"] or ci["not_after"].isoformat()
+            sent = notified.setdefault(key, [])
+            stage = next((n for n in sorted(s["notify_days"]) if d <= n), None)
+            if stage is not None and stage not in sent:
+                sent.append(stage)
+                events.append({
+                    "kind": "到期提醒",
+                    "domain": name,
+                    "home_url": home_url(dom),
+                    "detail": f"剩余 {d} 天（{fmt_cst(ci['not_after'])} 北京时间到期）",
+                    "links": dom_links(dom),
+                })
+            for k in list(notified)[:-3]:
+                notified.pop(k, None)
+            # 仅在没有续期事件时，检查"生效状态变化"
+            probes = probe_all(s, dom, ci)
+            prev = rec.get("probe_state", {})
+            now = {p["endpoint"]: ("ok" if p["match"] else "bad") for p in probes}
+            changed = [ep for ep, v in now.items() if prev.get(ep) and prev.get(ep) != v]
+            rec["probe_state"] = now
+            if changed and not any(e["domain"] == name for e in events):
+                events.append({
+                    "kind": "生效变化",
+                    "domain": name,
+                    "home_url": home_url(dom),
+                    "detail": probe_summary(probes),
+                    "links": dom_links(dom) + probe_links(probes),
+                })
+            continue
+
+        # 需要签发 / 续期
+        why = "NAS 上没有可用证书" if ci is None else f"剩余 {days_left(ci['not_after'])} 天，已到续期阈值"
+        log(f"{name}: {why}，开始签发")
+        ok, msg = run_issue(s, dom, acct)
+        if not ok:
+            failed = True
+            rec.update(last_result="fail", last_error=msg)
+            events.append({"kind": "签发失败", "domain": name, "home_url": home_url(dom),
+                           "detail": f"{why}\n{msg}", "links": dom_links(dom)})
+            continue
+
+        ok2, msg2 = archive_and_publish(s, dom, os.path.join(s["staging_dir"], ns + ".pem"),
+                                        os.path.join(s["staging_dir"], ns + ".key"))
+        if not ok2:
+            failed = True
+            rec.update(last_result="fail", last_error=msg2)
+            events.append({"kind": "部署失败", "domain": name, "home_url": home_url(dom),
+                           "detail": f"证书已签发但未能落 NAS\n{msg2}", "links": dom_links(dom)})
+            continue
+
+        newci = cert_info(pem)
+        d2 = days_left(newci["not_after"]) if newci else 0
+        rec.update(last_result="ok", last_issue=rec["last_check"], last_error="",
+                   not_after=newci["not_after"].isoformat() if newci else "", days=d2,
+                   serial=newci["serial"] if newci else "", notified={})
+        detail = f"{why}\n新证书有效期至 {fmt_cst(newci['not_after'])}（北京时间），剩余 {d2} 天\n{msg2}"
+        trig = try_trigger(s, dom)
+        if trig:
+            detail += f"\n下游：{trig}"
+        probes = probe_all(s, dom, newci)
+        rec["probe_state"] = {p["endpoint"]: ("ok" if p["match"] else "bad") for p in probes}
+        ps = probe_summary(probes)
+        if ps:
+            detail += f"\n生效：{ps}"
+        events.append({"kind": "已续期" if ci else "已签发", "domain": name,
+                       "home_url": home_url(dom), "detail": detail,
+                       "links": dom_links(dom) + probe_links(probes)})
+
+    state_save(s["state_path"], st)
+
+    if events:
+        subject, text, hb = build_mail(s, events, failed)
+        ok, msg = send_mail(s, subject, text, hb)
+        log(f"{msg}（{len(events)} 条）")
+        if not ok:
+            failed = True
+    else:
+        log("无变动，不发信")
+
+    return 1 if failed else 0
+
+
+def cmd_mail_test(s: dict) -> int:
+    events = []
+    for d in s["_domains"]:
+        ci = cert_info(os.path.join(s["nas_dir"], nas_name(d) + ".pem"))
+        probes = probe_all(s, d, ci)
+        ps = probe_summary(probes)
+        events.append({
+            "kind": "测试",
+            "domain": d["name"],
+            "home_url": home_url(d),
+            "detail": "测试信：验证通知通道、生效探查，以及下面链接可点击。"
+                      + (f"\n生效：{ps}" if ps else ""),
+            "links": dom_links(d),
+        })
+    subject, text, hb = build_mail(s, events, False)
+    subject = "[certhub] 测试信 · " + fmt_cst(datetime.now(timezone.utc))[:10]
+    ok, msg = send_mail(s, subject, text, hb)
+    print(msg)
+    return 0 if ok else 1
+
+
+def main(argv: list[str]) -> int:
+    cmd = argv[1] if len(argv) > 1 else "check"
+    s = settings()
+    if cmd == "check":
+        return cmd_check(s)
+    if cmd == "list":
+        return cmd_list(s)
+    if cmd == "probe":
+        return cmd_probe(s)
+    if cmd == "issue":
+        if len(argv) < 3:
+            print("用法：certhub issue <域名>")
+            return 2
+        return cmd_issue(s, argv[2])
+    if cmd == "mail-test":
+        return cmd_mail_test(s)
+    print(f"未知命令 {cmd}；可用：check | list | probe | issue <域名> | mail-test")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

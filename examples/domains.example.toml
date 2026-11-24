@@ -1,0 +1,50 @@
+# certhub 域名清单示例
+# 复制到 /etc/certhub/domains.toml 后按需修改。
+# 这就是全部的"后台"——改完不用重启，下一次 certhub check 直接生效。
+
+[settings]
+# 剩余天数 <= 这个值就续期。若下游有更严格的 checkend 门槛，这里必须 >= 它
+renew_before_days = 30
+# 到期提醒档位（天），同一张证书同一档位只发一次
+notify_days = [30, 14, 7, 3, 1]
+# 证书落盘目录（可以是 NAS 挂载点）
+nas_dir = "/mnt/nas/certs"
+# acme.sh 位置与工作目录
+acme_bin = "/opt/acme.sh/acme.sh"
+acme_home = "/var/lib/certhub/acme"
+# ec-256 或 rsa-2048
+keylength = "ec-256"
+ca = "letsencrypt"
+# 本地保留的历史版本数
+keep_versions = 5
+# 端口探查超时（秒）
+probe_timeout = 8
+# 写完 NAS 后是否立刻触发下游单元（需要 sudoers 放行 systemctl；默认 false，等下游自己的定时器）
+trigger_after_write = false
+
+# deploy 字段 -> 下游 systemd 单元
+[units]
+wiki = "wiki-cert-sync.service"
+
+# ---- 一张单域名证书 + 两个端口探查 ----
+[[domain]]
+name = "wiki.example.com"
+file = "wiki.example.com"
+san = ["www.wiki.example.com"]
+# 裸端口默认用域名当主机；也可写 "other.host:8443"
+probe = [39070, 8443]
+home_url = "https://wiki.example.com:39070/"
+deploy = "wiki"
+links = [
+  { label = "NAS 网盘", url = "http://nas.example.lan:5000/" },
+  { label = "证书目录（NAS）", url = "file://nas.example.lan/certs/", text = '\\nas.example.lan\certs\' },
+]
+
+# ---- 一张通配符证书（自动包含裸域）----
+[[domain]]
+name = "*.example.com"
+file = "wildcard.example.com"
+probe = [443]
+links = [
+  { label = "控制台", url = "https://console.example.com/" },
+]

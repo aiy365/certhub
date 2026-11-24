@@ -1,0 +1,10 @@
+[Unit]
+Description=每天巡检证书到期（UTC 02:20 = 北京时间 10:20）
+
+[Timer]
+OnCalendar=*-*-* 02:20:00 UTC
+Persistent=true
+RandomizedDelaySec=5m
+
+[Install]
+WantedBy=timers.target

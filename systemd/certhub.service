@@ -1,0 +1,14 @@
+[Unit]
+Description=certhub 证书到期巡检与续期
+Documentation=https://github.com/aiy365/certhub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# 改成实际运行用户（需要能写 nas_dir 和 /var/lib/certhub）
+User=certhub
+Group=certhub
+ExecStart=/usr/local/bin/certhub check
+Nice=10
+TimeoutStartSec=3600

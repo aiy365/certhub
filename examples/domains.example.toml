@@ -19,28 +19,35 @@ ca = "letsencrypt"
 keep_versions = 5
 # 端口探查超时（秒）
 probe_timeout = 8
-# 写完 NAS 后是否立刻触发下游单元（需要 sudoers 放行 systemctl；默认 false，等下游自己的定时器）
+# watch 模式：证书剩余天数低于此值就告警（用于别人自管的证书）
+watch_warn_days = 45
+# 写完 NAS 后是否立刻触发下游单元（需要 sudoers 放行 systemctl；默认 false）
 trigger_after_write = false
 
 # deploy 字段 -> 下游 systemd 单元
 [units]
 wiki = "wiki-cert-sync.service"
 
-# ---- 一张单域名证书 + 两个端口探查 ----
+# ---- 单域名证书 + 两种端口探查 ----
 [[domain]]
 name = "wiki.example.com"
 file = "wiki.example.com"
 san = ["www.wiki.example.com"]
-# 裸端口默认用域名当主机；也可写 "other.host:8443"
-probe = [39070, 8443]
 home_url = "https://wiki.example.com:39070/"
 deploy = "wiki"
+probe = [
+  # owned（默认）：这个端口必须下发本清单里的那张证书，比对指纹
+  39070,
+  # watch：这台设备自己管证书（NAS/路由器/一体机），只探活 + 报天数 + 校验 SAN
+  { host = "10.0.0.2", port = 443,  sni = "wiki.example.com", mode = "watch", note = "NAS 自维护" },
+  { host = "10.0.0.2", port = 5006, sni = "wiki.example.com", mode = "watch", note = "WebDAV" },
+]
 links = [
-  { label = "NAS 网盘", url = "http://nas.example.lan:5000/" },
-  { label = "证书目录（NAS）", url = "file://nas.example.lan/certs/", text = '\\nas.example.lan\certs\' },
+  { label = "管理后台", url = "https://wiki.example.com:39070/" },
+  { label = "证书目录", url = "file://nas.example.lan/certs/", text = '\\nas.example.lan\certs\' },
 ]
 
-# ---- 一张通配符证书（自动包含裸域）----
+# ---- 通配符证书（自动包含裸域）----
 [[domain]]
 name = "*.example.com"
 file = "wildcard.example.com"

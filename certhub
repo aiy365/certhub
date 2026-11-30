@@ -54,6 +54,7 @@ DEFAULTS = {
     "keep_versions": 5,
     "acme_timeout": 600,
     "probe_timeout": 8,
+    "watch_warn_days": 30,
     "trigger_after_write": False,
 }
 
@@ -161,32 +162,69 @@ def fmt_cst(dt: datetime) -> str:
 
 
 # ---------------------------------------------------------------- 端口生效探查
-def probe_endpoints(s: dict, dom: dict) -> list[tuple[str, int]]:
-    """probe 支持三种写法：39070 / "39070" / "host:port"。裸端口用域名当主机。"""
-    out: list[tuple[str, int]] = []
+def san_covers(sni: str, sans: list[str]) -> bool:
+    """证书 SAN 是否覆盖该主机名（通配符只覆盖一级）"""
+    sni = sni.lower()
+    for s in (x.lower() for x in sans):
+        if s == sni:
+            return True
+        if s.startswith("*.") and sni.endswith(s[1:]) and sni.count(".") == s.count("."):
+            return True
+    return False
+
+
+def probe_specs(dom: dict) -> list[dict]:
+    """probe 项支持四种写法：
+
+        39070                                      # 本域名 + 该端口，owned
+        "host:port"                                # 指定主机，owned
+        { port = 443, host = "10.0.0.2", sni = "x.example.com", mode = "watch" }
+        { port = 5006, mode = "watch", note = "WebDAV" }
+
+    mode = "owned"（默认）：端口应下发「清单里管的那张证书」，比对指纹
+    mode = "watch"        ：端口由别人管证，只探活 + 报剩余天数 + 校验 SAN 覆盖
+    """
+    default_host = dom["name"].replace("*.", "")
+    out: list[dict] = []
+    seen: set[tuple] = set()
     for item in dom.get("probe", []) or []:
-        txt = str(item).strip()
-        if ":" in txt and not txt.isdigit():
-            host, port = txt.rsplit(":", 1)
+        if isinstance(item, dict):
+            try:
+                spec = {
+                    "host": str(item.get("host") or default_host),
+                    "port": int(item.get("port")),
+                    "sni": str(item.get("sni") or default_host),
+                    "mode": str(item.get("mode") or "owned"),
+                    "note": str(item.get("note") or ""),
+                }
+            except (TypeError, ValueError):
+                log(f"忽略无端口 probe 项：{item}")
+                continue
         else:
-            host, port = dom["name"].replace("*.", ""), txt
-        try:
-            out.append((host, int(port)))
-        except ValueError:
-            log(f"忽略无法解析的 probe 项：{item}")
-    # 去重且保持顺序
-    seen, uniq = set(), []
-    for hp in out:
-        if hp not in seen:
-            seen.add(hp)
-            uniq.append(hp)
-    return uniq
+            txt = str(item).strip()
+            if ":" in txt and not txt.isdigit():
+                host, port = txt.rsplit(":", 1)
+            else:
+                host, port = default_host, txt
+            try:
+                spec = {"host": host, "port": int(port), "sni": default_host,
+                        "mode": "owned", "note": ""}
+            except ValueError:
+                log(f"忽略无法解析的 probe 项：{item}")
+                continue
+        key = (spec["host"], spec["port"], spec["sni"], spec["mode"])
+        if key not in seen:
+            seen.add(key)
+            out.append(spec)
+    return out
 
 
-def probe_one(host: str, port: int, sni: str, managed_fp: str, timeout: int = 8) -> dict:
-    rec = {"endpoint": f"{host}:{port}", "host": host, "port": port,
-           "reachable": False, "match": False, "fp": "", "not_after": None,
-           "raw_issuer": "", "san": [], "err": ""}
+def probe_one(spec: dict, managed_fp: str, timeout: int = 8, warn_days: int = 30) -> dict:
+    host, port, sni = spec["host"], spec["port"], spec["sni"]
+    rec = {"endpoint": f"{host}:{port}", "host": host, "port": port, "sni": sni,
+           "mode": spec["mode"], "note": spec["note"],
+           "reachable": False, "match": False, "san_ok": False, "days": None,
+           "status": "bad", "fp": "", "not_after": None, "raw_issuer": "", "san": [], "err": ""}
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -199,13 +237,25 @@ def probe_one(host: str, port: int, sni: str, managed_fp: str, timeout: int = 8)
             return rec
         rec["reachable"] = True
         rec["fp"] = hashlib.sha256(der).hexdigest()
-        rc, out = sh_bytes(["openssl", "x509", "-inform", "DER", "-noout", "-enddate", "-issuer", "-ext", "subjectAltName"], stdin=der)
-        txt = out.decode("utf-8", "replace")
-        info = parse_cert_text(txt)
+        rc, out = sh_bytes(["openssl", "x509", "-inform", "DER", "-noout", "-enddate",
+                            "-issuer", "-ext", "subjectAltName"], stdin=der)
+        info = parse_cert_text(out.decode("utf-8", "replace"))
         rec["not_after"] = info.get("not_after")
         rec["raw_issuer"] = info.get("raw_issuer", "")
         rec["san"] = info.get("san", [])
-        rec["match"] = bool(managed_fp) and rec["fp"] == managed_fp
+        rec["days"] = days_left(rec["not_after"]) if rec["not_after"] else None
+        rec["san_ok"] = san_covers(sni, rec["san"])
+        if spec["mode"] == "watch":
+            if not rec["san_ok"]:
+                rec["status"] = "bad"
+                rec["err"] = f"证书 SAN 不含 {sni}"
+            elif rec["days"] is not None and rec["days"] <= warn_days:
+                rec["status"] = "warn"
+            else:
+                rec["status"] = "ok"
+        else:
+            rec["match"] = bool(managed_fp) and rec["fp"] == managed_fp
+            rec["status"] = "ok" if rec["match"] else "bad"
     except socket.timeout:
         rec["err"] = "连接超时"
     except ConnectionRefusedError:
@@ -219,8 +269,8 @@ def probe_one(host: str, port: int, sni: str, managed_fp: str, timeout: int = 8)
 
 def probe_all(s: dict, dom: dict, managed: dict | None) -> list[dict]:
     fp = (managed or {}).get("der_sha256", "")
-    sni = dom["name"].replace("*.", "")
-    return [probe_one(h, p, sni, fp, s["probe_timeout"]) for h, p in probe_endpoints(s, dom)]
+    warn = int(s.get("watch_warn_days", 30))
+    return [probe_one(sp, fp, s["probe_timeout"], warn) for sp in probe_specs(dom)]
 
 
 def probe_summary(probes: list[dict]) -> str:
@@ -228,15 +278,22 @@ def probe_summary(probes: list[dict]) -> str:
         return ""
     parts = []
     for p in probes:
+        label = str(p["port"]) if p["mode"] == "owned" else f"{p['port']}👁"
         if not p["reachable"]:
-            parts.append(f"{p['port']} ✗ {p['err']}")
+            parts.append(f"{label} ✗ {p['err']}")
+            continue
+        d = p["days"] if p["days"] is not None else 0
+        if p["mode"] == "watch":
+            if p["status"] == "ok":
+                parts.append(f"{label} 剩 {d} 天")
+            elif p["status"] == "warn":
+                parts.append(f"{label} ⚠️ 剩 {d} 天，该换了")
+            else:
+                parts.append(f"{label} ⚠️ {p['err'] or '证书异常'}")
         elif p["match"]:
-            d = days_left(p["not_after"]) if p["not_after"] else -999
-            parts.append(f"{p['port']} ✅ 已生效（剩 {d} 天）")
+            parts.append(f"{label} ✅ 已生效（剩 {d} 天）")
         else:
-            d = days_left(p["not_after"]) if p["not_after"] else -999
-            when = f"{d} 天" if d >= 0 else f"已过期 {-d} 天"
-            parts.append(f"{p['port']} ⚠️ 仍在用旧证书（{when}）")
+            parts.append(f"{label} ⚠️ 仍在用旧证书（{d} 天）")
     return " · ".join(parts)
 
 
@@ -456,8 +513,8 @@ def cmd_list(s: dict) -> int:
         d = days_left(ci["not_after"])
         st = "已过期" if d < 0 else ("紧急" if d <= 7 else ("即将到期" if d <= s["renew_before_days"] else "正常"))
         probes = probe_all(s, dom, ci)
-        ok = sum(1 for p in probes if p["match"])
-        ps = f"{ok}/{len(probes)} 已生效" if probes else "未登记"
+        ok = sum(1 for p in probes if p["status"] == "ok")
+        ps = f"{ok}/{len(probes)} 正常" if probes else "未登记"
         print(f"{dom['name']:<24}{fmt_utc(ci['not_after']):<20}{d:>5}  {st:<8} {ps:<22} {ns}.pem")
     print()
     print("明细：certhub probe")
@@ -478,10 +535,13 @@ def cmd_probe(s: dict) -> int:
                 print(f"   {p['endpoint']:<34} ✗ {p['err']}")
                 rc = 1
                 continue
-            mark = "✅ 已生效" if p["match"] else "⚠️ 旧证书"
-            left = days_left(p["not_after"]) if p["not_after"] else -999
+            if p["mode"] == "watch":
+                mark = {"ok": "👁 正常", "warn": "👁 将到期", "bad": "👁 异常"}[p["status"]]
+            else:
+                mark = "✅ 已生效" if p["match"] else "⚠️ 旧证书"
+            left = p["days"] if p["days"] is not None else 0
             print(f"   {p['endpoint']:<34} {mark:<10} 剩 {left:>4} 天  {p['raw_issuer'][:46]}")
-            if not p["match"]:
+            if p["status"] != "ok":
                 rc = 1
     return rc
 
@@ -538,7 +598,7 @@ def cmd_check(s: dict) -> int:
             # 仅在没有续期事件时，检查"生效状态变化"
             probes = probe_all(s, dom, ci)
             prev = rec.get("probe_state", {})
-            now = {p["endpoint"]: ("ok" if p["match"] else "bad") for p in probes}
+            now = {p["endpoint"]: p["status"] for p in probes}
             changed = [ep for ep, v in now.items() if prev.get(ep) and prev.get(ep) != v]
             rec["probe_state"] = now
             if changed and not any(e["domain"] == name for e in events):
@@ -581,7 +641,7 @@ def cmd_check(s: dict) -> int:
         if trig:
             detail += f"\n下游：{trig}"
         probes = probe_all(s, dom, newci)
-        rec["probe_state"] = {p["endpoint"]: ("ok" if p["match"] else "bad") for p in probes}
+        rec["probe_state"] = {p["endpoint"]: p["status"] for p in probes}
         ps = probe_summary(probes)
         if ps:
             detail += f"\n生效：{ps}"
